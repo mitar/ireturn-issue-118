@@ -1,0 +1,302 @@
+package peerdb
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	"gitlab.com/tozd/go/errors"
+	"gitlab.com/tozd/go/x"
+	"gitlab.com/tozd/identifier"
+	"gitlab.com/tozd/waf"
+
+	"gitlab.com/peerdb/peerdb/coordinator"
+	"gitlab.com/peerdb/peerdb/storage"
+	"gitlab.com/peerdb/peerdb/store"
+)
+
+// 10 MB.
+const maxPayloadSize = int64(10 << 20)
+
+type storageBeginUploadRequest struct {
+	Size      int64  `json:"size"`
+	MediaType string `json:"mediaType"`
+	Filename  string `json:"filename"`
+}
+
+// TODO: Add Validate to beginUploadRequest.
+//       We should validate that Size is non-negative and under some limit.
+//       That media type looks correct (or is of allowlisted media type.
+//       We should UTF8 normalize filename and sanitize it to really be a filename only.
+
+type storageBeginUploadResponse struct {
+	Session identifier.Identifier `json:"session"`
+}
+
+// StorageBeginUploadPostAPI handles POST requests to begin a chunked file upload session.
+func (s *Service) StorageBeginUploadPostAPI(w http.ResponseWriter, req *http.Request, _ waf.Params) {
+	defer req.Body.Close()              //nolint:errcheck
+	defer io.Copy(io.Discard, req.Body) //nolint:errcheck
+
+	ctx := req.Context()
+
+	var payload storageBeginUploadRequest
+	errE := x.DecodeJSONWithoutUnknownFields(req.Body, &payload)
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	session, errE := site.Base.BeginUpload(ctx, payload.Size, payload.MediaType, payload.Filename)
+	if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, storageBeginUploadResponse{Session: session}, nil)
+}
+
+// StorageUploadChunkPostAPI handles POST requests to upload a chunk of data during a file upload session.
+func (s *Service) StorageUploadChunkPostAPI(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	defer req.Body.Close()              //nolint:errcheck
+	defer io.Copy(io.Discard, req.Body) //nolint:errcheck
+
+	ctx := req.Context()
+
+	session, errE := identifier.MaybeString(params["session"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	if !req.Form.Has("start") {
+		s.BadRequestWithError(w, req, errors.New(`"start" query parameter is missing`))
+		return
+	}
+
+	start, err := strconv.ParseInt(req.Form.Get("start"), 10, 64)
+	if err != nil {
+		s.BadRequestWithError(w, req, errors.WithStack(err))
+		return
+	}
+
+	if start < 0 {
+		s.BadRequestWithError(w, req, errors.New(`negative "start" query parameter`))
+		return
+	}
+
+	if req.ContentLength < 0 || req.ContentLength > maxPayloadSize {
+		s.BadRequestWithError(w, req, errors.New("invalid content length"))
+		return
+	}
+
+	buffer := make([]byte, req.ContentLength)
+	_, err = io.ReadFull(req.Body, buffer)
+	if err != nil {
+		s.BadRequestWithError(w, req, errors.WithStack(err))
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	errE = site.Base.UploadChunk(ctx, session, buffer, start)
+	if errors.Is(errE, coordinator.ErrSessionNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrAlreadyEnded) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, storage.ErrInvalidChunk) {
+		s.BadRequestWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, []byte(`{"success":true}`), nil)
+}
+
+// StorageListChunksGetAPI handles GET requests to list all uploaded chunks for a file upload session.
+func (s *Service) StorageListChunksGetAPI(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	ctx := req.Context()
+
+	session, errE := identifier.MaybeString(params["session"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	chunks, errE := site.Base.ListChunks(ctx, session)
+	if errors.Is(errE, coordinator.ErrSessionNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrAlreadyEnded) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, chunks, nil)
+}
+
+type storageGetChunkResponse struct {
+	Start  int64 `json:"start"`
+	Length int64 `json:"length"`
+}
+
+// StorageGetChunkGetAPI handles GET requests to retrieve start position and length of a specific chunk in a file upload session.
+func (s *Service) StorageGetChunkGetAPI(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	ctx := req.Context()
+
+	session, errE := identifier.MaybeString(params["session"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	chunk, err := strconv.ParseInt(params["chunk"], 10, 64)
+	if err != nil {
+		s.BadRequestWithError(w, req, errors.WithStack(err))
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	start, length, errE := site.Base.GetChunk(ctx, session, chunk)
+	if errors.Is(errE, coordinator.ErrSessionNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrAlreadyEnded) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrOperationNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, storageGetChunkResponse{Start: start, Length: length}, nil)
+}
+
+type emptyRequest struct{}
+
+// StorageEndUploadPostAPI handles POST requests to finalize a file upload session.
+func (s *Service) StorageEndUploadPostAPI(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	defer req.Body.Close()              //nolint:errcheck
+	defer io.Copy(io.Discard, req.Body) //nolint:errcheck
+
+	ctx := req.Context()
+
+	session, errE := identifier.MaybeString(params["session"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	var ea emptyRequest
+	errE = x.DecodeJSONWithoutUnknownFields(req.Body, &ea)
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	errE = site.Base.EndUpload(ctx, session)
+	if errors.Is(errE, coordinator.ErrSessionNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrAlreadyEnded) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, storage.ErrEndNotPossible) {
+		s.BadRequestWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, []byte(`{"success":true}`), nil)
+}
+
+// StorageDiscardUploadPostAPI handles POST requests to discard a file upload session.
+func (s *Service) StorageDiscardUploadPostAPI(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	defer req.Body.Close()              //nolint:errcheck
+	defer io.Copy(io.Discard, req.Body) //nolint:errcheck
+
+	ctx := req.Context()
+
+	session, errE := identifier.MaybeString(params["session"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	var ea emptyRequest
+	errE = x.DecodeJSONWithoutUnknownFields(req.Body, &ea)
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	errE = site.Base.DiscardUpload(ctx, session)
+	if errors.Is(errE, coordinator.ErrSessionNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errors.Is(errE, coordinator.ErrAlreadyEnded) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	s.WriteJSON(w, req, []byte(`{"success":true}`), nil)
+}
+
+// StorageGet handles GET requests to retrieve a stored file by its ID.
+func (s *Service) StorageGet(w http.ResponseWriter, req *http.Request, params waf.Params) {
+	ctx := req.Context()
+
+	id, errE := identifier.MaybeString(params["id"])
+	if errE != nil {
+		s.BadRequestWithError(w, req, errE)
+		return
+	}
+
+	site := waf.MustGetSite[*Site](ctx)
+
+	data, metadata, errE := site.Base.GetFile(ctx, id)
+	if errors.Is(errE, store.ErrValueNotFound) {
+		s.NotFoundWithError(w, req, errE)
+		return
+	} else if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+
+	w.Header().Set("Content-Type", metadata.MediaType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Etag", metadata.Etag)
+	if metadata.Filename != "" {
+		w.Header().Set("Content-Disposition", `inline; filename*=UTF-8''`+url.PathEscape(metadata.Filename))
+	}
+
+	http.ServeContent(w, req, "", time.Time(metadata.At), bytes.NewReader(data))
+}

@@ -1,0 +1,16 @@
+version: "2"
+linters:
+  default: none
+  enable:
+    - ireturn
+    - nolintlint
+  settings:
+    nolintlint:
+      require-specific: true
+      allow-unused: false
+formatters:
+  enable:
+    - gofmt
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

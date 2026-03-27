@@ -1,0 +1,139 @@
+package peerdb
+
+import (
+	"github.com/alecthomas/kong"
+	mapset "github.com/deckarep/golang-set/v2"
+	"gitlab.com/tozd/go/cli"
+	"gitlab.com/tozd/go/errors"
+	"gitlab.com/tozd/go/zerolog"
+	"gitlab.com/tozd/waf"
+)
+
+const (
+	// DefaultListen is the default TCP listen address.
+	DefaultListen = ":8080"
+	// DefaultProxyTo is the default URL to proxy to during development.
+	DefaultProxyTo = "http://localhost:5173"
+	// DefaultElastic is the default Elasticsearch URL.
+	DefaultElastic = "http://127.0.0.1:9200"
+	// DefaultIndex is the default Elasticsearch index name.
+	DefaultIndex = "peerdb"
+	// DefaultSchema is the default database schema name.
+	DefaultSchema = "peerdb"
+	// DefaultTitle is the default application title.
+	DefaultTitle = "PeerDB"
+)
+
+// PostgresConfig contains configuration for PostgreSQL database connection.
+//
+//nolint:lll
+type PostgresConfig struct {
+	URL    kong.FileContentFlag `                           env:"URL_PATH" help:"File with PostgreSQL database URL."                              placeholder:"PATH" required:"" short:"d" yaml:"database"`
+	Schema string               `default:"${defaultSchema}"                help:"Name of PostgreSQL schema to use when sites are not configured." placeholder:"NAME"                       yaml:"schema"`
+}
+
+// ElasticConfig contains configuration for ElasticSearch connection.
+type ElasticConfig struct {
+	URL   string `default:"${defaultElastic}" help:"URL of the ElasticSearch instance."                                placeholder:"URL"  short:"e" yaml:"elastic"`
+	Index string `default:"${defaultIndex}"   help:"Name of ElasticSearch index to use when sites are not configured." placeholder:"NAME"           yaml:"index"`
+}
+
+// Globals describes top-level (global) flags.
+type Globals struct {
+	zerolog.LoggingConfig `yaml:",inline"`
+
+	Version kong.VersionFlag `help:"Show program's version and exit."                                              short:"V" yaml:"-"`
+	Config  cli.ConfigFlag   `help:"Load configuration from a JSON or YAML file." name:"config" placeholder:"PATH" short:"c" yaml:"-"`
+
+	Postgres PostgresConfig `embed:"" envprefix:"POSTGRES_" prefix:"postgres." yaml:"postgres"`
+	Elastic  ElasticConfig  `embed:"" envprefix:"ELASTIC_"  prefix:"elastic."  yaml:"elastic"`
+
+	Sites []Site `help:"Site configuration as JSON or YAML. Can be provided multiple times." name:"site" placeholder:"SITE" sep:"none" short:"s" yaml:"sites"`
+}
+
+// Validate validates the global configuration.
+func (g *Globals) Validate() error {
+	domains := mapset.NewThreadUnsafeSet[string]()
+	for i, site := range g.Sites {
+		// This is not validated when Site is not populated by Kong.
+		if site.Domain == "" {
+			errE := errors.New("domain is required for site")
+			errors.Details(errE)["index"] = i
+			return errE
+		}
+
+		// To make sure validation is called.
+		err := site.Validate()
+		if err != nil {
+			return errors.WithStack(err)
+		}
+
+		// We cannot use kong to set these defaults, so we do it here.
+		if site.Index == "" {
+			site.Index = DefaultIndex
+		}
+		if site.Title == "" {
+			site.Title = DefaultTitle
+		}
+
+		if !domains.Add(site.Domain) {
+			errE := errors.New("duplicate site for domain")
+			errors.Details(errE)["domain"] = site.Domain
+			return errE
+		}
+
+		// Site might have been changed, so we assign it back.
+		g.Sites[i] = site
+	}
+
+	return nil
+}
+
+// Config provides configuration.
+// It is used as configuration for Kong command-line parser as well.
+type Config struct {
+	Globals `yaml:"globals"`
+
+	Serve    ServeCommand    `cmd:"" default:"withargs" help:"Run HTTP server. Default command." yaml:"serve"`
+	Populate PopulateCommand `cmd:""                    help:"Populate database with documents." yaml:"populate"`
+}
+
+// ServeCommand contains configuration for the serve command.
+//
+//nolint:lll
+type ServeCommand struct {
+	Server waf.Server[*Site] `embed:"" yaml:",inline"`
+
+	Username string               `                    help:"Require authentication to access all sites. Its username."                    yaml:"username"`
+	Password kong.FileContentFlag `env:"PASSWORD_PATH" help:"Require authentication to access all sites. Its password." placeholder:"PATH" yaml:"password"`
+
+	Domain string `                          group:"Let's Encrypt:" help:"Domain name to request for Let's Encrypt's certificate when sites are not configured." name:"tls.domain" placeholder:"STRING"           yaml:"domain"`
+	Title  string `default:"${defaultTitle}"                        help:"Title to be shown to the users when sites are not configured."                                           placeholder:"NAME"   short:"T" yaml:"title"`
+}
+
+// Validate validates the serve command configuration.
+func (c *ServeCommand) Validate() error {
+	// We have to call Validate on kong-embedded structs ourselves.
+	// See: https://github.com/alecthomas/kong/issues/90
+	err := c.Server.HTTPS.Validate()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if c.Domain != "" && c.Server.HTTPS.LetsEncryptCache == "" {
+		return errors.New("Let's Encrypt's cache directory is required for Let's Encrypt's certificate")
+	}
+
+	if (c.Username != "" && c.Password == nil) || (c.Username == "" && c.Password != nil) {
+		return errors.New("both username and password have to be set to require authentication, or neither")
+	}
+
+	return nil
+}
+
+// PopulateCommand contains configuration for the populate command.
+type PopulateCommand struct {
+	SaveDir   string `help:"Save intermediate structs as files into a directory."            name:"save"   placeholder:"DIR" short:"S" type:"path" yaml:"saveDir"`
+	OutputDir string `help:"Save documents as files into a directory."                       name:"output" placeholder:"DIR" short:"O" type:"path" yaml:"outputDir"`
+	DryRun    bool   `help:"Dry run. Do everything, but insert documents into the database."                                                       yaml:"dryRun"`
+}
